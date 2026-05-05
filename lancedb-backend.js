@@ -33,6 +33,19 @@ function sanitizeTableName(collectionId) {
 }
 
 /**
+ * Coerce a value to a safe integer for inclusion in a LanceDB SQL filter.
+ * Hashes are interpolated into where-clauses, so we reject anything that
+ * isn't a whole number to keep the expression unambiguous.
+ */
+function toSafeInt(value, label = 'hash') {
+    const n = Number(value);
+    if (!Number.isInteger(n)) {
+        throw new Error(`Invalid ${label}: ${value}`);
+    }
+    return n;
+}
+
+/**
  * LanceDB Backend Manager
  * Singleton that manages LanceDB connections and operations
  * Organizes collections by embedding source (like ST's standard backend)
@@ -335,8 +348,10 @@ class LanceDBBackend {
 
         const collection = await this.getCollection(collectionId, source);
 
-        // Delete by hash
-        const deleteFilter = `hash IN (${hashes.join(',')})`;
+        // Delete by hash. Validate every hash is an integer so we can't be
+        // tricked into building a malformed/expanded filter expression.
+        const safeHashes = hashes.map(h => toSafeInt(h));
+        const deleteFilter = `hash IN (${safeHashes.join(',')})`;
 
         await collection.delete(deleteFilter);
 
@@ -465,10 +480,12 @@ class LanceDBBackend {
 
         const collection = await this.getCollection(collectionId, source);
 
-        // Query for specific hash
+        // Query for specific hash. Coerce to integer so the where-clause
+        // can never carry attacker-supplied expression fragments.
+        const safeHash = toSafeInt(hash);
         const results = await collection
             .query()
-            .where(`hash = ${hash}`)
+            .where(`hash = ${safeHash}`)
             .select(['hash', 'text', 'vector', 'metadata'])
             .toArray();
 

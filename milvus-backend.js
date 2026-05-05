@@ -17,6 +17,27 @@
 import { MilvusClient, DataType } from '@zilliz/milvus2-sdk-node';
 
 /**
+ * Coerce a value to a safe integer for inclusion in a Milvus filter
+ * expression. Hashes are interpolated into boolean expressions, so we
+ * reject anything that isn't a whole number.
+ */
+function toSafeInt(value, label = 'hash') {
+    const n = Number(value);
+    if (!Number.isInteger(n)) {
+        throw new Error(`Invalid ${label}: ${value}`);
+    }
+    return n;
+}
+
+/**
+ * Escape a string for inclusion inside double-quoted Milvus expression
+ * literals (e.g. `field == "value"`). Backslashes first, then quotes.
+ */
+function escapeMilvusString(value) {
+    return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
  * Milvus Backend Manager
  * Manages Milvus connection and operations
  */
@@ -314,7 +335,8 @@ class MilvusBackend {
         const mainCollection = 'vecthare_main';
 
         try {
-            const expr = `hash in [${hashes.join(',')}]`;
+            const safeHashes = hashes.map(h => toSafeInt(h));
+            const expr = `hash in [${safeHashes.join(',')}]`;
             await this.client.delete({
                 collection_name: mainCollection,
                 filter: expr
@@ -330,12 +352,19 @@ class MilvusBackend {
      */
     _buildFilterExpr(filters) {
         const conditions = [];
-        
-        if (filters.type) conditions.push(`type == "${filters.type}"`);
-        if (filters.sourceId) conditions.push(`sourceId == "${filters.sourceId}"`);
-        if (filters.embeddingSource) conditions.push(`embeddingSource == "${filters.embeddingSource}"`);
-        if (filters.timestampAfter) conditions.push(`timestamp >= ${filters.timestampAfter}`);
-        
+
+        // String fields: escape so a value containing `"` cannot break out
+        // of the quoted literal and append additional clauses.
+        if (filters.type) conditions.push(`type == "${escapeMilvusString(filters.type)}"`);
+        if (filters.sourceId) conditions.push(`sourceId == "${escapeMilvusString(filters.sourceId)}"`);
+        if (filters.embeddingSource) conditions.push(`embeddingSource == "${escapeMilvusString(filters.embeddingSource)}"`);
+        // Numeric field: only accept finite numbers so we never interpolate
+        // an arbitrary expression after `>=`.
+        if (filters.timestampAfter !== undefined && filters.timestampAfter !== null) {
+            const ts = Number(filters.timestampAfter);
+            if (Number.isFinite(ts)) conditions.push(`timestamp >= ${ts}`);
+        }
+
         return conditions.length > 0 ? conditions.join(' && ') : '';
     }
 
@@ -422,9 +451,10 @@ class MilvusBackend {
         const mainCollection = 'vecthare_main';
 
         try {
+            const safeHash = toSafeInt(hash);
             const results = await this.client.query({
                 collection_name: mainCollection,
-                filter: `hash == ${hash}`,
+                filter: `hash == ${safeHash}`,
                 output_fields: ['hash', 'text', 'vector', 'metadata'],
                 limit: 1
             });

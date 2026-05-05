@@ -12,7 +12,7 @@
 
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import sanitize from 'sanitize-filename';
 import vectra from 'vectra';
 import lancedbBackend from './lancedb-backend.js';
@@ -549,20 +549,31 @@ export async function init(router) {
             }
 
             const vectorsPath = req.user.directories.vectors;
+            const safeCollection = sanitize(String(collectionId));
+            if (!safeCollection) {
+                return res.status(400).json({ error: 'Invalid collectionId' });
+            }
             let folderPath;
 
             if (backend === 'lancedb') {
                 // LanceDB structure: lancedb/{source}/{collectionId}.lance
-                const effectiveSource = source || 'bananabread';
-                folderPath = path.join(vectorsPath, 'lancedb', effectiveSource, `${collectionId}.lance`);
+                const effectiveSource = sanitize(String(source || 'bananabread'));
+                folderPath = path.join(vectorsPath, 'lancedb', effectiveSource, `${safeCollection}.lance`);
             } else if (backend === 'qdrant') {
                 return res.status(400).json({ error: 'Qdrant collections are stored remotely' });
             } else {
-                const effectiveSource = source || 'transformers';
-                folderPath = path.join(vectorsPath, effectiveSource, collectionId);
+                const effectiveSource = sanitize(String(source || 'transformers'));
+                folderPath = path.join(vectorsPath, effectiveSource, safeCollection);
             }
 
             folderPath = path.resolve(folderPath);
+
+            // Defence in depth: even though each path component is sanitized,
+            // make sure the final resolved path stays inside the vectors dir.
+            const vectorsRoot = path.resolve(vectorsPath);
+            if (folderPath !== vectorsRoot && !folderPath.startsWith(vectorsRoot + path.sep)) {
+                return res.status(400).json({ error: 'Invalid folder path' });
+            }
 
             try {
                 await fs.access(folderPath);
@@ -570,12 +581,16 @@ export async function init(router) {
                 return res.status(404).json({ error: `Folder not found: ${folderPath}` });
             }
 
+            // Use execFile so the path is passed as an argv entry, never
+            // interpolated into a shell command line.
             const platform = process.platform;
-            const cmd = platform === 'win32' ? `start "" "${folderPath}"`
-                : platform === 'darwin' ? `open "${folderPath}"`
-                : `xdg-open "${folderPath}"`;
-
-            exec(cmd, { shell: true });
+            if (platform === 'win32') {
+                execFile('explorer.exe', [folderPath]);
+            } else if (platform === 'darwin') {
+                execFile('open', [folderPath]);
+            } else {
+                execFile('xdg-open', [folderPath]);
+            }
             res.json({ success: true, path: folderPath });
 
         } catch (error) {
